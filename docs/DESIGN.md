@@ -26,11 +26,19 @@
 | 极端 logits (`±500`) 与分布外无关查询 | 指数上溢/下溢产生 NaN 或对噪声给出高置信放行 | 执行平移 LogSumExp/Softmax 防止溢出，结合温度缩放与自由能门限拒识 OOD 输入 | `src/geotextile_spec_query/geogrid_score_cal/service.py` | `tests/test_geogrid_score_cal.py::TestGeogridScoreCal::test_extreme_logits_shifted_logsumexp_stability` |
 | 多管理员并发提交灰度发布或回切 | 陈旧版本覆盖已生效的高版本词典 | 在 SQLite `BEGIN IMMEDIATE` 事务内校验 `expected_version` 乐观锁并拒绝过期提交 | `src/geotextile_spec_query/geogrid_dict_hub/service.py` | `tests/test_geogrid_dict_hub.py::TestGeogridDictHub::test_optimistic_lock_rejects_stale_version` |
 | 词典换版后下游缓存残留旧配置产物 | 改写与耐碱判定沿用旧版同义图或凭证 | 换版更新 SHA-256 `config_hash` 并同步清空同义图、耐碱策略与台账三模块缓存 | `src/geotextile_spec_query/geogrid_dict_hub/service.py` | `tests/test_geogrid_dict_hub.py::TestGeogridDictHub::test_version_change_propagates_cache_invalidation` |
+| 全量切换无法按查询分批尝新，且逐条人工禁令核清拖住新词生效 | 要么全量切新版、要么冻结新词 | `QueryGrayRouter` 以查询标识 SHA-256 稳定分桶，`bucket<gray_pct` 走新版灰度快照，其余查询按 `baseline_version_seq` 复现旧版；人工禁令作为独立最高层在两条路由上恒生效 | `src/geotextile_spec_query/alkali_gray_policy/gray_router.py`、`src/geotextile_spec_query/orchestrator.py` | `tests/test_alkali_release_contract.py::TestQueryLevelGrayRoutingEndToEnd` |
+| 新灰度发布或全量转正覆盖/丢失仍生效的人工禁令；重启后人工规则只来自静态配置 | 人工特批/禁令随版本载荷被空 `manual_overrides` 冲掉或进程重启消失 | SQLite `manual_bans` 持久化治理表为权威源，每次发版/转正/回切全量携带生效人工层；编排器启动从当前版本快照+禁令表恢复规则；同一 `rule_id` 幂等 upsert | `src/geotextile_spec_query/geogrid_dict_hub/service.py`、`src/geotextile_spec_query/orchestrator.py` | `tests/test_alkali_release_contract.py::TestManualBansSurviveReleasesAndRestart` |
+| 回滚或重启后台账中旧 `config_hash` 凭证仍展示旧排序/旧拦截 | 旧凭证被当作有效结果继续返回 | `reconcile_stale_vouchers` 按凭证留存上下文重算流水线，签发 `RECOMPUTED` 凭证并将旧凭证标记 `SUPERSEDED` 互链谱系；回滚包装器与编排器启动自动执行，另有 HTTP/CLI 手动入口与 dry-run | `src/geotextile_spec_query/orchestrator.py`、`src/geotextile_spec_query/grid_rewrite_ledger/service.py` | `tests/test_alkali_release_contract.py::TestStaleVoucherRecompute` |
+| 酸碱(pH)区间重叠且同层级禁令/放行矛盾 | 规则加载顺序或 rule_id 字典序任意决定，错误放行 | 两两区间交集分析输出冲突双方、生效层级数值与重叠区间；跨层级按层级裁决，同层级精确度可分按精确键，同层级同范围相反动作置 `HOLD` 暂缓放行并签发冲突审计凭证 | `src/geotextile_spec_query/alkali_gray_policy/service.py` | `tests/test_alkali_release_contract.py::TestIntervalOverlapHoldArbitration`、`TestOverlapHoldCredentialEndToEnd` |
 | 离线评测集中存在空相关集或全负样本 | `0/0` 除零崩溃或全负桶呈现虚假高分 | 显式输出 `EMPTY_EVAL_SET`、`EMPTY_RELEVANT_SKIPPED` 与 `ZERO_POSITIVE_GROUND_TRUTH` 状态码 | `src/geotextile_spec_query/geogrid_bench_eval/service.py` | `tests/test_geogrid_bench_eval.py::TestGeogridBenchEval::test_empty_and_zero_positive_safety` |
 
 ## 4. 核心一致性与工程不变式
 - **配置指纹与传播一致性**：`geogrid_dict_hub` 每次推进版本或回切均计算规范化 JSON 的 SHA-256 指纹 `config_hash`，并向 `polymer_syngraph`、`alkali_gray_policy` 和 `grid_rewrite_ledger` 传播缓存失效事件。下游任一模块若收到与自身缓存不一致的 `config_hash`，立即拒绝旧缓存并重算。
-- **仲裁顺序无关与物理守恒**：`alkali_gray_policy` 在任意规则输入排列下产出相同终裁与冲突清单；`geogrid_score_cal` 保证任意有限输入下 Softmax 概率非负且求和误差 `< 1e-6`；`grid_rewrite_ledger` 采用同目录临时文件 `fsync` + `os.replace` 保证台账文件原子更新，遇不可写路径自动降级为内存缓冲并标记 `LEDGER_DISK_DEGRADED`。
+- **人工禁令跨版本存续不变式**：`manual_bans` 表中的生效禁令是版本无关的最高仲裁层；任何 `CANARY` 发布、`BASELINE` 转正、`ROLLBACK` 回切都不得删除或覆盖该层，且每条新版本载荷必须携带当前全量生效人工快照；重启后编排器必须先恢复该层再对外服务。
+- **灰度选流确定性不变式**：同一 `(query_id 或 query_raw, gray_pct, mode, 显式桶)` 在任意进程与重启下得到同一 `GrayRouteDecision`；未命中灰度桶的查询使用 `baseline_version_seq` 快照，其结果与直接对该历史版本执行改写一致（人工层除外，人工层始终叠加当前生效禁令）。
+- **凭证重算谱系不变式**：重算只追加 `RECOMPUTED` 凭证并把旧凭证置 `SUPERSEDED`，不物理删除审计记录；旧凭证与新凭证通过 `lineage.recomputed_from/superseded_by` 互链，重算结果必须等于用当前生效规则对留存上下文重新执行流水线的结果。
+- **仲裁顺序无关与物理守恒**：`alkali_gray_policy` 在任意规则输入排列下产出相同终裁与冲突清单；区间冲突记录中的双方与层级不随规则顺序变化；`geogrid_score_cal` 保证任意有限输入下 Softmax 概率非负且求和误差 `< 1e-6`；`grid_rewrite_ledger` 采用同目录临时文件 `fsync` + `os.replace` 保证台账文件原子更新，遇不可写路径自动降级为内存缓冲并标记 `LEDGER_DISK_DEGRADED`。
+- **效力存疑暂缓不变式**：当最高生效层级内存在区间重叠且动作相反、精确度无法区分的规则冲突时，系统不得按 rule_id 字典序或动作严重度静默放行/阻断，必须输出 `HOLD`、清空改写集合，并在凭证中给出冲突双方、层级与重叠区间。
 
 ## 5. 当前范围与运行边界
 - 全程仅依赖 Python 3.11 标准库与本地 SQLite WAL 文件，离线断网环境可直接构建与运行。

@@ -26,7 +26,10 @@ ROUTE_MANIFEST = [
     {"method": "POST", "path": "/api/dict/canary", "summary": "发布耐碱词典灰度版本并广播失效下游缓存"},
     {"method": "POST", "path": "/api/dict/promote", "summary": "灰度版本全量转正"},
     {"method": "POST", "path": "/api/dict/rollback", "summary": "词典回切并失效下游缓存"},
-    {"method": "POST", "path": "/api/dict/override", "summary": "下发手动最高优先级阻断/放行覆盖"},
+    {"method": "POST", "path": "/api/dict/override", "summary": "下发手动最高优先级阻断/放行覆盖（跨发版存续）"},
+    {"method": "GET", "path": "/api/dict/manual-bans", "summary": "查询仍生效的人工禁令台账"},
+    {"method": "POST", "path": "/api/dict/gray-plan", "summary": "按确定性哈希分桶规划哪些查询先用新版"},
+    {"method": "POST", "path": "/api/ledger/reconcile", "summary": "按当前生效规则重算失效旧凭证的排序与拦截"},
     {"method": "POST", "path": "/api/eval/benchmark", "summary": "离线 Recall@k / MRR 与阻断核验"},
     {"method": "GET", "path": "/api/ledger/vouchers", "summary": "查询改写与高碱阻断凭证台账"},
 ]
@@ -106,8 +109,9 @@ class GeogridHttpApp:
                     raw_query=str(body.get("query", "")),
                     soil_env=str(body.get("soil_env", "neutral_clay")),
                     soil_ph=float(body.get("soil_ph", 7.0)),
-                    gray_bucket=int(body.get("gray_bucket", 0)),
+                    gray_bucket=body.get("gray_bucket"),
                     candidate_logits=body.get("candidate_logits"),
+                    query_id=body.get("query_id"),
                 )
                 return (HTTPStatus.OK, out)
 
@@ -147,7 +151,7 @@ class GeogridHttpApp:
                 )
 
             if method == "POST" and path == "/api/dict/promote":
-                state = self.orchestrator.dict_hub.promote_to_baseline(
+                state = self.orchestrator.promote_to_baseline(
                     expected_version=int(body["expected_version"]),
                     operator=str(body.get("operator", "api_client")),
                 )
@@ -158,11 +162,13 @@ class GeogridHttpApp:
                         "baseline_version_seq": state.baseline_version_seq,
                         "config_hash": state.config_hash,
                         "mode": state.mode.value,
+                        "gray_pct": state.gray_pct,
+                        "manual_ban_count": len(self.orchestrator.list_manual_bans(active_only=True)),
                     },
                 )
 
             if method == "POST" and path == "/api/dict/rollback":
-                state = self.orchestrator.dict_hub.rollback_to_baseline(
+                state = self.orchestrator.rollback_to_baseline(
                     expected_version=int(body["expected_version"]),
                     target_version_seq=int(body["target_version_seq"]) if body.get("target_version_seq") is not None else None,
                     operator=str(body.get("operator", "api_client")),
@@ -174,6 +180,8 @@ class GeogridHttpApp:
                         "active_version_seq": state.active_version_seq,
                         "config_hash": state.config_hash,
                         "mode": state.mode.value,
+                        "gray_pct": state.gray_pct,
+                        "reconciliation": getattr(state, "reconciliation", None),
                     },
                 )
 
@@ -188,6 +196,8 @@ class GeogridHttpApp:
                     reason_code=str(body.get("reason_code", "MANUAL_OVERRIDE_TRIGGERED")),
                     detail=str(body.get("detail", "人工紧急阻断")),
                     expected_version=int(body["expected_version"]),
+                    effective_from=body.get("effective_from"),
+                    effective_to=body.get("effective_to"),
                 )
                 return (
                     HTTPStatus.OK,
@@ -195,8 +205,30 @@ class GeogridHttpApp:
                         "active_version_seq": state.active_version_seq,
                         "config_hash": state.config_hash,
                         "mode": state.mode.value,
+                        "gray_pct": state.gray_pct,
+                        "manual_ban_count": len(self.orchestrator.list_manual_bans(active_only=True)),
                     },
                 )
+
+            if method == "GET" and path == "/api/dict/manual-bans":
+                active_only = qs.get("active_only", ["true"])[0].lower() not in {"0", "false", "no"}
+                return (
+                    HTTPStatus.OK,
+                    {"manual_bans": self.orchestrator.list_manual_bans(active_only=active_only)},
+                )
+
+            if method == "POST" and path == "/api/dict/gray-plan":
+                queries = list(body.get("queries", []))
+                plan = self.orchestrator.plan_query_routes(queries)
+                return (HTTPStatus.OK, plan)
+
+            if method == "POST" and path in {"/api/ledger/reconcile", "/api/ledger/recompute"}:
+                report = self.orchestrator.reconcile_stale_vouchers(
+                    dry_run=bool(body.get("dry_run", False)),
+                    reason=str(body.get("reason", "api_reconcile")),
+                    limit=int(body["limit"]) if body.get("limit") is not None else None,
+                )
+                return (HTTPStatus.OK, report)
 
             if method == "POST" and path == "/api/eval/benchmark":
                 rep = self.orchestrator.evaluate_benchmark_data(

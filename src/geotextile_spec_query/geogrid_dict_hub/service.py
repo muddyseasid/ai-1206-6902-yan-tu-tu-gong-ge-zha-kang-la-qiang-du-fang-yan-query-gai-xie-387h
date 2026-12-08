@@ -142,6 +142,28 @@ class GeogridDictHubService:
             )
             """
         )
+        # 人工禁令是独立于词典发布版本的最高生效层：灰度发布/转正/回切只合并携带，
+        # 绝不删除；进程重启后从该表恢复并重新叠加到当前生效规则集。
+        self._conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS manual_bans (
+                rule_id TEXT PRIMARY KEY,
+                polymer TEXT NOT NULL,
+                soil_env TEXT NOT NULL,
+                min_ph REAL NOT NULL,
+                max_ph REAL NOT NULL,
+                action TEXT NOT NULL,
+                reason_code TEXT NOT NULL,
+                detail TEXT NOT NULL,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                effective_from TEXT,
+                effective_to TEXT,
+                source TEXT NOT NULL DEFAULT 'manual',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            )
+            """
+        )
         cur = self._conn.execute("SELECT COUNT(*) AS cnt FROM dict_active_state")
         if cur.fetchone()["cnt"] == 0:
             now = _utc_now()
@@ -377,4 +399,130 @@ class GeogridDictHubService:
                 "recorded_at": str(r["recorded_at"]),
             }
             for r in rows
+        ]
+
+    # ------------------------------------------------------------------
+    # 仍生效人工禁令的持久化治理层（跨灰度/转正/回切/重启存续）
+    # ------------------------------------------------------------------
+    def upsert_manual_ban(self, ban: Dict[str, Any]) -> Dict[str, Any]:
+        """新增或更新一条人工禁令（按 rule_id 幂等），返回持久化后的禁令视图。"""
+        now = _utc_now()
+        rule_id = str(ban["rule_id"])
+        existing = self._conn.execute(
+            "SELECT created_at FROM manual_bans WHERE rule_id = ?", (rule_id,)
+        ).fetchone()
+        created_at = str(existing["created_at"]) if existing is not None else now
+        self._conn.execute(
+            """
+            INSERT INTO manual_bans (
+                rule_id, polymer, soil_env, min_ph, max_ph, action, reason_code, detail,
+                enabled, effective_from, effective_to, source, created_at, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(rule_id) DO UPDATE SET
+                polymer=excluded.polymer,
+                soil_env=excluded.soil_env,
+                min_ph=excluded.min_ph,
+                max_ph=excluded.max_ph,
+                action=excluded.action,
+                reason_code=excluded.reason_code,
+                detail=excluded.detail,
+                enabled=excluded.enabled,
+                effective_from=excluded.effective_from,
+                effective_to=excluded.effective_to,
+                source=excluded.source,
+                updated_at=excluded.updated_at
+            """,
+            (
+                rule_id,
+                str(ban["polymer"]).upper(),
+                str(ban["soil_env"]),
+                float(ban.get("min_ph", 0.0)),
+                float(ban.get("max_ph", 14.0)),
+                str(ban.get("action", "BLOCK")).upper(),
+                str(ban.get("reason_code", "MANUAL_OVERRIDE_TRIGGERED")),
+                str(ban.get("detail", "")),
+                1 if bool(ban.get("enabled", True)) else 0,
+                ban.get("effective_from") or None,
+                ban.get("effective_to") or None,
+                str(ban.get("source", "manual")),
+                created_at,
+                now,
+            ),
+        )
+        return self.get_manual_ban(rule_id)  # type: ignore[return-value]
+
+    def get_manual_ban(self, rule_id: str) -> Optional[Dict[str, Any]]:
+        row = self._conn.execute("SELECT * FROM manual_bans WHERE rule_id = ?", (str(rule_id),)).fetchone()
+        return None if row is None else self._row_to_manual_ban(row)
+
+    @staticmethod
+    def _row_to_manual_ban(row: sqlite3.Row) -> Dict[str, Any]:
+        return {
+            "rule_id": str(row["rule_id"]),
+            "tier": "MANUAL_DISABLE",
+            "polymer": str(row["polymer"]),
+            "soil_env": str(row["soil_env"]),
+            "min_ph": float(row["min_ph"]),
+            "max_ph": float(row["max_ph"]),
+            "action": str(row["action"]),
+            "reason_code": str(row["reason_code"]),
+            "detail": str(row["detail"]),
+            "enabled": bool(int(row["enabled"])),
+            "effective_from": row["effective_from"],
+            "effective_to": row["effective_to"],
+            "source": str(row["source"]),
+            "created_at": str(row["created_at"]),
+            "updated_at": str(row["updated_at"]),
+        }
+
+    def list_manual_bans(
+        self,
+        active_only: bool = False,
+        at: Optional[str] = None,
+    ) -> List[Dict[str, Any]]:
+        """列出人工禁令；``active_only`` 时仅返回启用且在生效时间窗内的禁令。"""
+        moment = at or _utc_now()
+        sql = "SELECT * FROM manual_bans"
+        params: List[Any] = []
+        if active_only:
+            sql += (
+                " WHERE enabled = 1"
+                " AND (effective_from IS NULL OR effective_from <= ?)"
+                " AND (effective_to IS NULL OR effective_to >= ?)"
+            )
+            params.extend([moment, moment])
+        sql += " ORDER BY rule_id ASC"
+        rows = self._conn.execute(sql, params).fetchall()
+        return [self._row_to_manual_ban(r) for r in rows]
+
+    def set_manual_ban_enabled(self, rule_id: str, enabled: bool) -> bool:
+        cur = self._conn.execute(
+            "UPDATE manual_bans SET enabled = ?, updated_at = ? WHERE rule_id = ?",
+            (1 if enabled else 0, _utc_now(), str(rule_id)),
+        )
+        return cur.rowcount == 1
+
+    def delete_manual_ban(self, rule_id: str) -> bool:
+        cur = self._conn.execute("DELETE FROM manual_bans WHERE rule_id = ?", (str(rule_id),))
+        return cur.rowcount == 1
+
+    def active_manual_override_dicts(self, at: Optional[str] = None) -> List[Dict[str, Any]]:
+        """生成可写入版本 payload / 解析为 PolicyRule 的人工覆盖字典列表。"""
+        return [
+            {
+                "rule_id": b["rule_id"],
+                "tier": "MANUAL_DISABLE",
+                "polymer": b["polymer"],
+                "soil_env": b["soil_env"],
+                "min_ph": b["min_ph"],
+                "max_ph": b["max_ph"],
+                "action": b["action"],
+                "reason_code": b["reason_code"],
+                "detail": b["detail"],
+                "enabled": b["enabled"],
+                "effective_from": b["effective_from"],
+                "effective_to": b["effective_to"],
+                "source": b["source"],
+            }
+            for b in self.list_manual_bans(active_only=True, at=at)
         ]

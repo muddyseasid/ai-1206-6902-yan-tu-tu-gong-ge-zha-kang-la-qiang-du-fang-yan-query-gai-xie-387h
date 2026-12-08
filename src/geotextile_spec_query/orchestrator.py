@@ -7,9 +7,10 @@ from typing import Any, Dict, List, Optional, Sequence
 
 from geotextile_spec_query.alkali_gray_policy import (
     AlkaliGrayPolicyService,
+    GrayRoute,
     PolicyAction,
     PolicyRule,
-    PolicyTier,
+    QueryGrayRouter,
     SoilContext,
 )
 from geotextile_spec_query.geogrid_bench_eval import (
@@ -91,15 +92,162 @@ class GeogridQueryOrchestrator:
             ledger_service=self.ledger,
             initial_payload=initial_payload,
         )
+        self.gray_router = QueryGrayRouter()
+        # 同义图边仅来自版本载荷、按哈希不可变，可缓存；策略规则还会叠加独立的
+        # 持久化人工禁令层（其变更不改变旧版本哈希），因此规则每次按当前人工层重解析。
+        self._route_edges_cache: Dict[str, List[SynonymEdge]] = {}
+
         state = self.dict_hub.get_state()
-        self.syngraph.invalidate_for_config(state.config_hash)
-        self.policy.invalidate_for_config(state.config_hash)
         self.ledger.invalidate_for_config(state.config_hash)
+        # 重启后按 SQLite 中当前生效版本快照 + 持久化人工禁令恢复运行时规则，
+        # 而不是仅依赖随仓库的静态配置文件。
+        self._restore_active_release(state)
 
         self.bench_eval = GeogridBenchEvalService()
 
+        # 重启后台账中绑定旧 config_hash 的失效凭证按当前生效规则重算排序与拦截。
+        try:
+            self.startup_reconcile_report: Dict[str, Any] = self.reconcile_stale_vouchers(
+                reason="restart"
+            )
+        except Exception as exc:  # noqa: BLE001 - 重算失败不得阻断服务启动
+            self.startup_reconcile_report = {"reason": "restart", "error": str(exc)}
+
     def close(self) -> None:
         self.dict_hub.close()
+
+    # ------------------------------------------------------------------
+    # 生效版本恢复、人工禁令叠加与查询级灰度选流
+    # ------------------------------------------------------------------
+    def _manual_override_dicts(self, payload: Dict[str, Any]) -> List[Dict[str, Any]]:
+        """合并持久化人工禁令表（权威）与版本载荷内的人工覆盖快照。"""
+        durable = self.dict_hub.active_manual_override_dicts()
+        durable_ids = {str(r["rule_id"]) for r in durable}
+        carried = [
+            dict(r)
+            for r in payload.get("manual_overrides", [])
+            if str(r.get("rule_id")) not in durable_ids and bool(r.get("enabled", True))
+        ]
+        return durable + carried
+
+    def _rules_for_payload(self, payload: Dict[str, Any], cache_hash: Optional[str] = None) -> List[PolicyRule]:
+        # cache_hash 仅用于调用方可读性；人工禁令层独立于版本载荷，故不做跨次缓存。
+        rule_dicts = list(payload.get("policy_rules", [])) + self._manual_override_dicts(payload)
+        return self.storage.parse_policy_rules({"baseline_rules": rule_dicts})
+
+    def _edges_for_payload(self, payload: Dict[str, Any], cache_hash: Optional[str] = None) -> List[SynonymEdge]:
+        if cache_hash is not None and cache_hash in self._route_edges_cache:
+            return self._route_edges_cache[cache_hash]
+        raw_edges = payload.get("synonym_edges", []) or self._rules_cfg.get("synonym_edges", [])
+        edges = [
+            SynonymEdge(str(e["src"]), str(e["dst"]), float(e.get("weight", 1.0)))
+            for e in raw_edges
+        ]
+        if cache_hash is not None:
+            self._route_edges_cache[cache_hash] = edges
+        return edges
+
+    def _seed_manual_bans_from_payload(self, payload: Dict[str, Any]) -> None:
+        """旧版本库重启迁移：把当前生效载荷内的人工禁令补登到持久化禁令表。"""
+        for raw in payload.get("manual_overrides", []):
+            try:
+                self.dict_hub.upsert_manual_ban({
+                    "rule_id": str(raw["rule_id"]),
+                    "polymer": str(raw.get("polymer", "")),
+                    "soil_env": str(raw.get("soil_env", "*")),
+                    "min_ph": float(raw.get("min_ph", 0.0)),
+                    "max_ph": float(raw.get("max_ph", 14.0)),
+                    "action": str(raw.get("action", "BLOCK")),
+                    "reason_code": str(raw.get("reason_code", "MANUAL_OVERRIDE_TRIGGERED")),
+                    "detail": str(raw.get("detail", "")),
+                    "enabled": bool(raw.get("enabled", True)),
+                    "effective_from": raw.get("effective_from"),
+                    "effective_to": raw.get("effective_to"),
+                    "source": str(raw.get("source", "payload_carryforward")),
+                })
+            except (KeyError, ValueError, TypeError):
+                continue
+
+    def _apply_release_state(self, state: DictHubState) -> None:
+        """把某个发布状态对应的版本快照（同义图 + 策略规则 + 人工禁令）装载到运行时。"""
+        rec = self.dict_hub.get_version(state.active_version_seq)
+        if rec is None:
+            return
+        self._seed_manual_bans_from_payload(rec.payload)
+        edges = self._edges_for_payload(rec.payload, cache_hash=state.config_hash)
+        self.syngraph.update_edges(edges, state.config_hash)
+        rules = self._rules_for_payload(rec.payload, cache_hash=state.config_hash)
+        self.policy.set_rules(
+            rules,
+            gray_rollout_pct=state.gray_pct,
+            config_hash=state.config_hash,
+        )
+
+    def _restore_active_release(self, state: DictHubState) -> None:
+        self._apply_release_state(state)
+
+    def _resolve_route(
+        self,
+        raw_query: str,
+        query_id: Optional[str],
+        gray_bucket: Optional[int],
+        state: DictHubState,
+    ) -> Dict[str, Any]:
+        """决定本次查询使用新版灰度还是复现上一稳定基线，并定位对应版本快照。"""
+        route_decision = self.gray_router.decide(
+            query_key=query_id or raw_query,
+            gray_pct=state.gray_pct,
+            mode=state.mode.value,
+            gray_bucket=gray_bucket,
+        )
+        active_rec = self.dict_hub.get_version(state.active_version_seq)
+        assert active_rec is not None
+        if route_decision.route == GrayRoute.BASELINE_FALLBACK:
+            target_seq = state.baseline_version_seq or state.active_version_seq
+            target_rec = self.dict_hub.get_version(target_seq) or active_rec
+            return {
+                "decision": route_decision,
+                "record": target_rec,
+                "config_hash": target_rec.config_hash,
+                "payload": target_rec.payload,
+                "runtime_active": False,
+                "ctx_threshold": -1,
+                "bucket": route_decision.bucket,
+            }
+        return {
+            "decision": route_decision,
+            "record": active_rec,
+            "config_hash": state.config_hash,
+            "payload": active_rec.payload,
+            "runtime_active": True,
+            "ctx_threshold": state.gray_pct,
+            "bucket": route_decision.bucket,
+        }
+
+    def _expand_route_equivalence(
+        self,
+        seed_term: str,
+        md_grade: int,
+        td_grade: int,
+        is_uniaxial: bool,
+        route_ctx: Dict[str, Any],
+    ):
+        if route_ctx["runtime_active"]:
+            return self.syngraph.expand_equivalence(
+                seed_term=seed_term,
+                md_grade=md_grade,
+                td_grade=td_grade,
+                is_uniaxial=is_uniaxial,
+                config_hash=route_ctx["config_hash"],
+            )
+        return self.syngraph.expand_equivalence(
+            seed_term=seed_term,
+            md_grade=md_grade,
+            td_grade=td_grade,
+            is_uniaxial=is_uniaxial,
+            config_hash=route_ctx["config_hash"],
+            extra_edges=self._edges_for_payload(route_ctx["payload"], cache_hash=route_ctx["config_hash"]),
+        )
 
     def _extract_numeric_spec(
         self,
@@ -154,14 +302,21 @@ class GeogridQueryOrchestrator:
         raw_query: str,
         soil_env: str = "neutral_clay",
         soil_ph: float = 7.0,
-        gray_bucket: int = 0,
+        gray_bucket: Optional[int] = None,
         candidate_logits: Optional[Dict[str, float]] = None,
+        query_id: Optional[str] = None,
+        lineage: Optional[Dict[str, Any]] = None,
+        voucher_status: str = "ACTIVE",
+        dry_run: bool = False,
     ) -> Dict[str, Any]:
-        """执行扫描、量纲归一、同义拆环改写、耐碱仲裁、概率校准/OOD 拒识及凭证落盘。"""
+        """执行扫描、量纲归一、同义拆环改写、查询级灰度选流、耐碱仲裁、校准/OOD 拒识及凭证落盘。"""
         dict_state = self.dict_hub.get_state()
         cfg_hash = dict_state.config_hash
+        route_ctx = self._resolve_route(raw_query, query_id, gray_bucket, dict_state)
+        route_decision = route_ctx["decision"]
+        effective_rule_hash = route_ctx["config_hash"]
         cache_key = self.ledger.build_cache_key(
-            raw_query, soil_env, soil_ph, gray_bucket, cfg_hash
+            raw_query, soil_env, soil_ph, route_ctx["bucket"], cfg_hash
         )
 
         scan_res = self.scanner.scan(raw_query)
@@ -178,25 +333,48 @@ class GeogridQueryOrchestrator:
         )
 
         is_uniaxial = norm_spec.direction.value == "UNIAXIAL"
-        eq_set = self.syngraph.expand_equivalence(
+        eq_set = self._expand_route_equivalence(
             seed_term=extracted["polymer"],
             md_grade=norm_spec.snapped_md_grade,
             td_grade=norm_spec.snapped_td_grade,
             is_uniaxial=is_uniaxial,
-            config_hash=cfg_hash,
+            route_ctx=route_ctx,
         )
 
         soil_ctx = SoilContext(
             soil_env=soil_env,
             soil_ph=float(soil_ph),
-            gray_bucket=int(gray_bucket),
-            gray_threshold=dict_state.gray_pct,
+            gray_bucket=int(route_ctx["bucket"]),
+            gray_threshold=int(route_ctx["ctx_threshold"]),
         )
-        alkali_decision = self.policy.evaluate(
-            polymer=eq_set.canonical_polymer,
-            soil_ctx=soil_ctx,
-            config_hash=cfg_hash,
-        )
+        if route_ctx["runtime_active"]:
+            alkali_decision = self.policy.evaluate(
+                polymer=eq_set.canonical_polymer,
+                soil_ctx=soil_ctx,
+                config_hash=cfg_hash,
+            )
+        else:
+            route_rules = self._rules_for_payload(
+                route_ctx["payload"], cache_hash=effective_rule_hash
+            )
+            alkali_decision = self.policy.evaluate(
+                polymer=eq_set.canonical_polymer,
+                soil_ctx=soil_ctx,
+                config_hash=effective_rule_hash,
+                rules_override=route_rules,
+            )
+
+        interval_conflict_dicts = [c.to_dict() for c in alkali_decision.interval_conflicts]
+        if alkali_decision.action == PolicyAction.HOLD:
+            conflict_resolution = (
+                "UNRESOLVED_SAME_LEVEL"
+                if any(c.hold for c in alkali_decision.interval_conflicts)
+                else "RULE_HOLD"
+            )
+        elif interval_conflict_dicts:
+            conflict_resolution = "PRIORITY_ARBITRATED"
+        else:
+            conflict_resolution = "ARBITRATED"
 
         logits_in = candidate_logits
         if logits_in is None:
@@ -208,18 +386,25 @@ class GeogridQueryOrchestrator:
 
         blocked_specs: List[str] = []
         filtered_rewrites: List[str] = []
-        if alkali_decision.action in {PolicyAction.BLOCK, PolicyAction.DOWNGRADE}:
+        if alkali_decision.action == PolicyAction.HOLD:
+            # 效力无法认定的区间：暂缓放行，仅登记被拦截的原材质候选，不输出任何改写。
+            blocked_specs = [
+                spec for spec in eq_set.spec_rewrites
+                if spec.startswith(eq_set.canonical_polymer) or eq_set.canonical_polymer in spec
+            ]
+            filtered_rewrites = []
+        elif alkali_decision.action in {PolicyAction.BLOCK, PolicyAction.DOWNGRADE}:
             blocked_specs = [
                 spec for spec in eq_set.spec_rewrites
                 if spec.startswith(eq_set.canonical_polymer) or eq_set.canonical_polymer in spec
             ]
             for sub_poly in alkali_decision.recommended_substitutes:
-                sub_eq = self.syngraph.expand_equivalence(
+                sub_eq = self._expand_route_equivalence(
                     seed_term=sub_poly,
                     md_grade=norm_spec.snapped_md_grade,
                     td_grade=norm_spec.snapped_td_grade,
                     is_uniaxial=is_uniaxial,
-                    config_hash=cfg_hash,
+                    route_ctx=route_ctx,
                 )
                 for s in sub_eq.spec_rewrites:
                     if s not in filtered_rewrites and s not in blocked_specs:
@@ -239,6 +424,9 @@ class GeogridQueryOrchestrator:
                 winning_rule_id=alkali_decision.voucher.winning_rule_id,
                 recommended_substitutes=list(alkali_decision.voucher.recommended_substitutes),
                 detail=alkali_decision.voucher.detail,
+                conflicts=[c.to_dict() for c in alkali_decision.voucher.conflicts]
+                or interval_conflict_dicts,
+                resolution=conflict_resolution,
             )
             if alkali_decision.voucher is not None
             else None
@@ -247,7 +435,12 @@ class GeogridQueryOrchestrator:
         warnings = list(norm_spec.warnings)
         if self.storage.db_degraded:
             warnings.append("SQLITE_MEMORY_FALLBACK")
+        if alkali_decision.action == PolicyAction.HOLD:
+            warnings.append("ACID_ALKALI_INTERVAL_CONFLICT_HOLD")
+        if route_decision.route == GrayRoute.BASELINE_FALLBACK:
+            warnings.append("GRAY_ROUTE_BASELINE_REPRODUCTION")
 
+        release_decision = "HELD" if alkali_decision.action == PolicyAction.HOLD else "RELEASED"
         ledger_res = self.ledger.record_voucher(
             query_raw=raw_query,
             normalized_query=scan_res.normalized_query,
@@ -264,11 +457,27 @@ class GeogridQueryOrchestrator:
             dict_version=dict_state.active_version_seq,
             cache_key=cache_key,
             warnings=warnings,
+            query_id=query_id,
+            soil_env_ctx=soil_env,
+            soil_ph_ctx=float(soil_ph),
+            gray_bucket=int(route_ctx["bucket"]),
+            route=route_decision.route.value,
+            rule_config_hash=effective_rule_hash,
+            voucher_status=voucher_status,
+            release_decision=release_decision,
+            interval_conflicts=interval_conflict_dicts,
+            lineage=lineage or {},
+            dry_run=dry_run,
         )
 
+        route_info = route_decision.to_dict()
+        route_info["active_config_hash"] = cfg_hash
+        route_info["rule_config_hash"] = effective_rule_hash
         return {
             "voucher": ledger_res.voucher.to_dict(),
             "ledger_cache_hit": ledger_res.cache_hit,
+            "release_decision": release_decision,
+            "gray_route": route_info,
             "scanner": {
                 "normalized_query": scan_res.normalized_query,
                 "dialect_rewrites": scan_res.dialect_rewrites,
@@ -304,6 +513,10 @@ class GeogridQueryOrchestrator:
                 "action": alkali_decision.action.value,
                 "winning_rule_id": alkali_decision.winning_rule.rule_id if alkali_decision.winning_rule else None,
                 "conflicts": [asdict(c) for c in alkali_decision.conflicts],
+                "interval_conflicts": interval_conflict_dicts,
+                "hold": alkali_decision.action == PolicyAction.HOLD,
+                "hold_reason": alkali_decision.hold_reason,
+                "resolution": conflict_resolution,
                 "cache_hit": alkali_decision.cache_hit,
             },
             "calibration": {
@@ -332,28 +545,58 @@ class GeogridQueryOrchestrator:
         extra_rules: Optional[List[Dict[str, Any]]] = None,
         operator: str = "subgrade_maintainer",
     ) -> DictHubState:
-        """发布耐碱词典灰度版本，并刷新下游策略/同义图配置与缓存失效。"""
+        """发布耐碱词典灰度版本。
+
+        新版本载荷会全量携带仍生效的人工禁令（持久化禁令表为准），
+        因此新灰度发布绝不会冲掉人工禁令；发布后装载对应版本快照到运行时。
+        """
         base_edges = list(self._rules_cfg.get("synonym_edges", [])) + list(extra_edges or [])
         base_rules = (
             list(self._soil_cfg.get("baseline_rules", []))
             + list(self._soil_cfg.get("gray_canary_rules", []))
             + list(extra_rules or [])
         )
+        manual_dicts = self.dict_hub.active_manual_override_dicts()
         req = PublishPayload(
             version_tag=version_tag,
             expected_version=expected_version,
             gray_pct=gray_pct,
             synonym_edges=base_edges,
             policy_rules=base_rules,
+            manual_overrides=manual_dicts,
             operator=operator,
         )
         state = self.dict_hub.publish_canary(req)
-        self.syngraph.update_edges(
-            [SynonymEdge(e["src"], e["dst"], float(e.get("weight", 1.0))) for e in base_edges],
-            state.config_hash,
+        self._route_edges_cache.pop(state.config_hash, None)
+        self._apply_release_state(state)
+        return state
+
+    def promote_to_baseline(
+        self,
+        expected_version: int,
+        operator: str = "subgrade_maintainer",
+    ) -> DictHubState:
+        """灰度全量转正：装载转正版本，并保证人工禁令层继续叠加生效。"""
+        state = self.dict_hub.promote_to_baseline(expected_version=expected_version, operator=operator)
+        self._apply_release_state(state)
+        return state
+
+    def rollback_to_baseline(
+        self,
+        expected_version: int,
+        target_version_seq: Optional[int] = None,
+        operator: str = "subgrade_maintainer",
+        reason: str = "耐碱策略异常回切",
+    ) -> DictHubState:
+        """回切稳定基线：装载回切版本规则，并按当前生效规则重算失效旧凭证。"""
+        state = self.dict_hub.rollback_to_baseline(
+            expected_version=expected_version,
+            target_version_seq=target_version_seq,
+            operator=operator,
+            reason=reason,
         )
-        parsed_rules = self.storage.parse_policy_rules({"baseline_rules": base_rules})
-        self.policy.set_rules(parsed_rules, gray_rollout_pct=state.gray_pct, config_hash=state.config_hash)
+        self._apply_release_state(state)
+        state.reconciliation = self.reconcile_stale_vouchers(reason="rollback")  # type: ignore[attr-defined]
         return state
 
     def set_manual_override(
@@ -367,45 +610,187 @@ class GeogridQueryOrchestrator:
         reason_code: str,
         detail: str,
         expected_version: int,
+        effective_from: Optional[str] = None,
+        effective_to: Optional[str] = None,
     ) -> DictHubState:
-        """下发手动最高优先级阻断/放行规则并提交词典版本变更。"""
-        cur_state = self.dict_hub.get_state()
-        cur_rec = self.dict_hub.get_version(cur_state.active_version_seq)
-        assert cur_rec is not None
-        overrides = [
-            r for r in cur_rec.payload.get("manual_overrides", [])
-            if r.get("rule_id") != rule_id
-        ]
-        overrides.append({
+        """下发手动最高优先级禁令/放行：持久化到人工禁令表并提交词典版本变更。
+
+        人工禁令独立于后续灰度/转正/回切存续；版本载荷同时保存全量人工层快照，
+        供审计与重启恢复。
+        """
+        action_value = PolicyAction(action.upper()).value
+        self.dict_hub.upsert_manual_ban({
             "rule_id": rule_id,
-            "tier": PolicyTier.MANUAL_DISABLE.name,
             "polymer": polymer.upper(),
             "soil_env": soil_env,
             "min_ph": min_ph,
             "max_ph": max_ph,
-            "action": PolicyAction(action.upper()).value,
+            "action": action_value,
             "reason_code": reason_code,
             "detail": detail,
             "enabled": True,
+            "effective_from": effective_from,
+            "effective_to": effective_to,
+            "source": "manual_review",
         })
+
+        cur_state = self.dict_hub.get_state()
+        cur_rec = self.dict_hub.get_version(cur_state.active_version_seq)
+        assert cur_rec is not None
+        manual_dicts = self.dict_hub.active_manual_override_dicts()
         req = PublishPayload(
             version_tag=f"{cur_rec.version_tag}-override",
             expected_version=expected_version,
             gray_pct=cur_rec.gray_pct,
             synonym_edges=cur_rec.payload.get("synonym_edges", []),
             policy_rules=cur_rec.payload.get("policy_rules", []),
-            manual_overrides=overrides,
+            manual_overrides=manual_dicts,
             note=f"手动覆盖规则 {rule_id}",
         )
         state = self.dict_hub.publish_canary(req)
-        updated_rec = self.dict_hub.get_version(state.active_version_seq)
-        assert updated_rec is not None
-        parsed_rules = self.storage.parse_policy_rules({
-            "baseline_rules": updated_rec.payload.get("policy_rules", []),
-            "manual_overrides": updated_rec.payload.get("manual_overrides", []),
-        })
-        self.policy.set_rules(parsed_rules, gray_rollout_pct=state.gray_pct, config_hash=state.config_hash)
+        self._route_edges_cache.pop(state.config_hash, None)
+        self._apply_release_state(state)
         return state
+
+    def list_manual_bans(self, active_only: bool = False) -> List[Dict[str, Any]]:
+        return self.dict_hub.list_manual_bans(active_only=active_only)
+
+    def plan_query_routes(self, queries: Sequence[Dict[str, Any]]) -> Dict[str, Any]:
+        """按当前灰度状态批量决定哪些查询先用新版（确定性哈希分桶）。"""
+        state = self.dict_hub.get_state()
+        partition = self.gray_router.partition(
+            queries, gray_pct=state.gray_pct, mode=state.mode.value
+        )
+        return {
+            "mode": state.mode.value,
+            "gray_pct": state.gray_pct,
+            "config_hash": state.config_hash,
+            "new_version_count": len(partition["new_version"]),
+            "baseline_reproduction_count": len(partition["baseline_reproduction"]),
+            **partition,
+        }
+
+    def reconcile_stale_vouchers(
+        self,
+        dry_run: bool = False,
+        reason: str = "manual",
+        limit: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        """对绑定旧 config_hash 的失效凭证按当前生效规则重算排序与拦截。
+
+        每条旧凭证会用其留存的查询上下文重新走改写-仲裁-校准流水线，
+        签发 ``RECOMPUTED`` 新凭证并把旧凭证标记为 ``SUPERSEDED``（保留审计谱系）。
+        ``dry_run=True`` 只返回重算前后对比，不写台账。
+        """
+        state = self.dict_hub.get_state()
+        active_hash = state.config_hash
+        stale = self.ledger.stale_vouchers(active_hash)
+        if limit is not None:
+            stale = stale[: max(0, int(limit))]
+
+        items: List[Dict[str, Any]] = []
+        recomputed = 0
+        failed = 0
+        action_changed = 0
+        ranking_changed = 0
+        held = 0
+
+        for old in stale:
+            item: Dict[str, Any] = {
+                "old_voucher_id": old.voucher_id,
+                "query_raw": old.query_raw,
+                "old_config_hash": old.config_hash,
+                "old_action": old.alkali_action,
+                "old_ranking": list(old.equivalent_specs),
+                "old_blocked_specs": list(old.blocked_specs),
+            }
+            try:
+                soil_env = (
+                    old.soil_env_ctx
+                    or (old.alkali_voucher.soil_env if old.alkali_voucher is not None else "")
+                    or "neutral_clay"
+                )
+                soil_ph = (
+                    old.soil_ph_ctx
+                    if old.soil_ph_ctx is not None
+                    else (old.alkali_voucher.soil_ph if old.alkali_voucher is not None else 7.0)
+                )
+                bucket = old.gray_bucket or self.gray_router.bucket_for_query(
+                    old.query_id or old.query_raw
+                )
+                result = self.rewrite_and_verify(
+                    raw_query=old.query_raw,
+                    soil_env=soil_env,
+                    soil_ph=float(soil_ph),
+                    gray_bucket=int(bucket),
+                    query_id=old.query_id,
+                    voucher_status="RECOMPUTED",
+                    lineage={
+                        "recomputed_from": old.voucher_id,
+                        "reason": reason,
+                        "old_config_hash": old.config_hash,
+                        "old_action": old.alkali_action,
+                    },
+                    dry_run=dry_run,
+                )
+                new_voucher = result["voucher"]
+                item.update({
+                    "new_voucher_id": new_voucher.get("voucher_id"),
+                    "new_config_hash": new_voucher.get("config_hash"),
+                    "new_action": new_voucher.get("alkali_action"),
+                    "new_ranking": list(new_voucher.get("equivalent_specs", [])),
+                    "new_blocked_specs": list(new_voucher.get("blocked_specs", [])),
+                    "route": new_voucher.get("route"),
+                    "release_decision": new_voucher.get("release_decision"),
+                    "interval_conflicts": new_voucher.get("interval_conflicts", []),
+                    "cache_hit": result.get("ledger_cache_hit"),
+                })
+                if old.alkali_action != new_voucher.get("alkali_action"):
+                    action_changed += 1
+                    item["action_changed"] = True
+                if list(old.equivalent_specs) != list(new_voucher.get("equivalent_specs", [])):
+                    ranking_changed += 1
+                    item["ranking_changed"] = True
+                if new_voucher.get("release_decision") == "HELD" or new_voucher.get("alkali_action") == "HOLD":
+                    held += 1
+                if not dry_run and not result.get("ledger_cache_hit"):
+                    self.ledger.mark_superseded(old.voucher_id, str(new_voucher.get("voucher_id")))
+                recomputed += 1
+            except Exception as exc:  # noqa: BLE001 - 单条失败不影响其余凭证重算
+                failed += 1
+                item["error"] = f"{type(exc).__name__}: {exc}"
+            items.append(item)
+
+        return {
+            "reason": reason,
+            "dry_run": bool(dry_run),
+            "active_config_hash": active_hash,
+            "active_version_seq": state.active_version_seq,
+            "scanned_stale": len(stale),
+            "recomputed": recomputed,
+            "failed": failed,
+            "action_changed": action_changed,
+            "ranking_changed": ranking_changed,
+            "held": held,
+            "items": items,
+        }
+
+    # 语义别名：不同入口文档/调用方可能使用 reconcile / recompute 命名。
+    def reconcile_vouchers(
+        self,
+        dry_run: bool = False,
+        reason: str = "manual",
+        limit: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return self.reconcile_stale_vouchers(dry_run=dry_run, reason=reason, limit=limit)
+
+    def recompute_stale_vouchers(
+        self,
+        dry_run: bool = False,
+        reason: str = "manual",
+        limit: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        return self.reconcile_stale_vouchers(dry_run=dry_run, reason=reason, limit=limit)
 
     def evaluate_benchmark_data(self, raw_cases: Sequence[Dict[str, Any]], k: int = 3) -> BenchEvalReport:
         cases = [
@@ -430,6 +815,7 @@ class GeogridQueryOrchestrator:
                 soil_ph=float(rec["soil_ph"]),
                 gray_bucket=int(rec["gray_bucket"]),
                 candidate_logits=rec.get("candidate_logits"),
+                query_id=rec.get("query_id"),
             )
             for rec in data["records"]
         ]

@@ -17,6 +17,21 @@ class AlkaliVoucherRecord:
     winning_rule_id: str
     recommended_substitutes: List[str]
     detail: str
+    conflicts: List[Dict[str, Any]] = field(default_factory=list)
+    resolution: str = "ARBITRATED"
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            "blocked_polymer": self.blocked_polymer,
+            "soil_env": self.soil_env,
+            "soil_ph": self.soil_ph,
+            "reason_code": self.reason_code,
+            "winning_rule_id": self.winning_rule_id,
+            "recommended_substitutes": list(self.recommended_substitutes),
+            "detail": self.detail,
+            "conflicts": [dict(c) for c in self.conflicts],
+            "resolution": self.resolution,
+        }
 
 
 @dataclass(frozen=True)
@@ -40,6 +55,17 @@ class RewriteVoucher:
     created_at: str
     disk_degraded: bool = False
     warnings: List[str] = field(default_factory=list)
+    # --- 发版选流、上下文与重算谱系（旧台账文件缺省可安全回退） ---
+    query_id: Optional[str] = None
+    soil_env_ctx: str = ""
+    soil_ph_ctx: Optional[float] = None
+    gray_bucket: int = 0
+    route: str = "ACTIVE"
+    rule_config_hash: Optional[str] = None
+    voucher_status: str = "ACTIVE"  # ACTIVE / RECOMPUTED / SUPERSEDED
+    release_decision: str = "RELEASED"  # RELEASED / HELD
+    interval_conflicts: List[Dict[str, Any]] = field(default_factory=list)
+    lineage: Dict[str, Any] = field(default_factory=dict)
 
     def to_dict(self) -> Dict[str, Any]:
         return {
@@ -52,15 +78,7 @@ class RewriteVoucher:
             "equivalent_specs": list(self.equivalent_specs),
             "blocked_specs": list(self.blocked_specs),
             "alkali_action": self.alkali_action,
-            "alkali_voucher": None if self.alkali_voucher is None else {
-                "blocked_polymer": self.alkali_voucher.blocked_polymer,
-                "soil_env": self.alkali_voucher.soil_env,
-                "soil_ph": self.alkali_voucher.soil_ph,
-                "reason_code": self.alkali_voucher.reason_code,
-                "winning_rule_id": self.alkali_voucher.winning_rule_id,
-                "recommended_substitutes": list(self.alkali_voucher.recommended_substitutes),
-                "detail": self.alkali_voucher.detail,
-            },
+            "alkali_voucher": None if self.alkali_voucher is None else self.alkali_voucher.to_dict(),
             "calibration_status": self.calibration_status,
             "ood_rejected": self.ood_rejected,
             "config_hash": self.config_hash,
@@ -68,6 +86,16 @@ class RewriteVoucher:
             "created_at": self.created_at,
             "disk_degraded": self.disk_degraded,
             "warnings": list(self.warnings),
+            "query_id": self.query_id,
+            "soil_env_ctx": self.soil_env_ctx,
+            "soil_ph_ctx": self.soil_ph_ctx,
+            "gray_bucket": int(self.gray_bucket),
+            "route": self.route,
+            "rule_config_hash": self.rule_config_hash,
+            "voucher_status": self.voucher_status,
+            "release_decision": self.release_decision,
+            "interval_conflicts": [dict(c) for c in self.interval_conflicts],
+            "lineage": dict(self.lineage),
         }
 
 
@@ -90,3 +118,6 @@ class LedgerSummary:
     cached_entries: int
     disk_degraded: bool
     ledger_path: Optional[str]
+    held_count: int = 0
+    superseded_count: int = 0
+    recomputed_count: int = 0

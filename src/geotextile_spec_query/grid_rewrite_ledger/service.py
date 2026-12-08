@@ -52,6 +52,8 @@ class GridRewriteLedgerService:
                         winning_rule_id=str(av["winning_rule_id"]),
                         recommended_substitutes=list(av.get("recommended_substitutes", [])),
                         detail=str(av["detail"]),
+                        conflicts=list(av.get("conflicts", []) or []),
+                        resolution=str(av.get("resolution", "ARBITRATED")),
                     )
                     if isinstance(av, dict)
                     else None
@@ -74,6 +76,20 @@ class GridRewriteLedgerService:
                     created_at=str(item["created_at"]),
                     disk_degraded=bool(item.get("disk_degraded", False)),
                     warnings=list(item.get("warnings", [])),
+                    query_id=item.get("query_id"),
+                    soil_env_ctx=str(item.get("soil_env_ctx", "") or ""),
+                    soil_ph_ctx=(
+                        float(item["soil_ph_ctx"])
+                        if item.get("soil_ph_ctx") is not None
+                        else None
+                    ),
+                    gray_bucket=int(item.get("gray_bucket", 0) or 0),
+                    route=str(item.get("route", "ACTIVE") or "ACTIVE"),
+                    rule_config_hash=item.get("rule_config_hash"),
+                    voucher_status=str(item.get("voucher_status", "ACTIVE") or "ACTIVE"),
+                    release_decision=str(item.get("release_decision", "RELEASED") or "RELEASED"),
+                    interval_conflicts=list(item.get("interval_conflicts", []) or []),
+                    lineage=dict(item.get("lineage", {}) or {}),
                 )
                 self._vouchers.append(v)
                 self._seq += 1
@@ -161,6 +177,17 @@ class GridRewriteLedgerService:
         dict_version: int,
         cache_key: Optional[str] = None,
         warnings: Optional[List[str]] = None,
+        query_id: Optional[str] = None,
+        soil_env_ctx: str = "",
+        soil_ph_ctx: Optional[float] = None,
+        gray_bucket: int = 0,
+        route: str = "ACTIVE",
+        rule_config_hash: Optional[str] = None,
+        voucher_status: str = "ACTIVE",
+        release_decision: str = "RELEASED",
+        interval_conflicts: Optional[List[Dict[str, Any]]] = None,
+        lineage: Optional[Dict[str, Any]] = None,
+        dry_run: bool = False,
     ) -> LedgerQueryResult:
         """签发改写/阻断凭证并原子落盘，同时写入绑定 config_hash 的查询缓存。"""
         if config_hash != self._active_config_hash:
@@ -174,6 +201,8 @@ class GridRewriteLedgerService:
         self._seq += 1
         voucher_id = f"GV-{dict_version:03d}-{self._seq:05d}"
         warn_list = list(warnings or [])
+        conflict_list = list(interval_conflicts or [])
+        lineage_dict = dict(lineage or {})
         voucher = RewriteVoucher(
             voucher_id=voucher_id,
             query_raw=query_raw,
@@ -192,7 +221,20 @@ class GridRewriteLedgerService:
             created_at=_utc_now(),
             disk_degraded=False,
             warnings=warn_list,
+            query_id=query_id,
+            soil_env_ctx=soil_env_ctx,
+            soil_ph_ctx=soil_ph_ctx,
+            gray_bucket=int(gray_bucket or 0),
+            route=route or "ACTIVE",
+            rule_config_hash=rule_config_hash,
+            voucher_status=voucher_status or "ACTIVE",
+            release_decision=release_decision or "RELEASED",
+            interval_conflicts=conflict_list,
+            lineage=lineage_dict,
         )
+        if dry_run:
+            # 仅计算将签发的凭证内容，不追加、不落盘、不写缓存（用于重算预览）。
+            return LedgerQueryResult(voucher=voucher, cache_hit=False)
         self._vouchers.append(voucher)
         disk_ok = self._atomic_write_json()
         if not disk_ok:
@@ -215,6 +257,16 @@ class GridRewriteLedgerService:
                 created_at=voucher.created_at,
                 disk_degraded=True,
                 warnings=warn_list_with_disk,
+                query_id=voucher.query_id,
+                soil_env_ctx=voucher.soil_env_ctx,
+                soil_ph_ctx=voucher.soil_ph_ctx,
+                gray_bucket=voucher.gray_bucket,
+                route=voucher.route,
+                rule_config_hash=voucher.rule_config_hash,
+                voucher_status=voucher.voucher_status,
+                release_decision=voucher.release_decision,
+                interval_conflicts=voucher.interval_conflicts,
+                lineage=voucher.lineage,
             )
             self._vouchers[-1] = voucher
 
@@ -222,6 +274,65 @@ class GridRewriteLedgerService:
             self._cache[cache_key] = voucher
 
         return LedgerQueryResult(voucher=voucher, cache_hit=False)
+
+    def all_vouchers(self) -> List[RewriteVoucher]:
+        """返回台账内全部凭证（按签发顺序）。"""
+        return list(self._vouchers)
+
+    def get_voucher(self, voucher_id: str) -> Optional[RewriteVoucher]:
+        for v in self._vouchers:
+            if v.voucher_id == voucher_id:
+                return v
+        return None
+
+    def stale_vouchers(self, active_config_hash: str) -> List[RewriteVoucher]:
+        """找出配置指纹已失效且尚未被重算谱系取代的旧凭证。"""
+        return [
+            v
+            for v in self._vouchers
+            if v.voucher_status != "SUPERSEDED" and v.config_hash != active_config_hash
+        ]
+
+    def mark_superseded(self, voucher_id: str, superseded_by: str) -> bool:
+        """将旧凭证标记为已被重算凭证取代，并原子落盘保留审计轨迹。"""
+        for idx, v in enumerate(self._vouchers):
+            if v.voucher_id != voucher_id:
+                continue
+            lineage = dict(v.lineage)
+            lineage["superseded_by"] = superseded_by
+            updated = RewriteVoucher(
+                voucher_id=v.voucher_id,
+                query_raw=v.query_raw,
+                normalized_query=v.normalized_query,
+                canonical_polymer=v.canonical_polymer,
+                md_kn_m=v.md_kn_m,
+                td_kn_m=v.td_kn_m,
+                equivalent_specs=v.equivalent_specs,
+                blocked_specs=v.blocked_specs,
+                alkali_action=v.alkali_action,
+                alkali_voucher=v.alkali_voucher,
+                calibration_status=v.calibration_status,
+                ood_rejected=v.ood_rejected,
+                config_hash=v.config_hash,
+                dict_version=v.dict_version,
+                created_at=v.created_at,
+                disk_degraded=v.disk_degraded,
+                warnings=list(v.warnings),
+                query_id=v.query_id,
+                soil_env_ctx=v.soil_env_ctx,
+                soil_ph_ctx=v.soil_ph_ctx,
+                gray_bucket=v.gray_bucket,
+                route=v.route,
+                rule_config_hash=v.rule_config_hash,
+                voucher_status="SUPERSEDED",
+                release_decision=v.release_decision,
+                interval_conflicts=list(v.interval_conflicts),
+                lineage=lineage,
+            )
+            self._vouchers[idx] = updated
+            self._atomic_write_json()
+            return True
+        return False
 
     def list_vouchers(self, limit: int = 50) -> List[RewriteVoucher]:
         if limit <= 0:
@@ -231,6 +342,9 @@ class GridRewriteLedgerService:
     def summarize(self) -> LedgerSummary:
         blocked = sum(1 for v in self._vouchers if v.alkali_action != "ALLOW")
         ood = sum(1 for v in self._vouchers if v.ood_rejected)
+        held = sum(1 for v in self._vouchers if v.release_decision == "HELD" or v.alkali_action == "HOLD")
+        superseded = sum(1 for v in self._vouchers if v.voucher_status == "SUPERSEDED")
+        recomputed = sum(1 for v in self._vouchers if v.voucher_status == "RECOMPUTED")
         return LedgerSummary(
             total_vouchers=len(self._vouchers),
             blocked_count=blocked,
@@ -239,4 +353,7 @@ class GridRewriteLedgerService:
             cached_entries=len(self._cache),
             disk_degraded=self._disk_degraded,
             ledger_path=str(self._ledger_path) if self._ledger_path is not None else None,
+            held_count=held,
+            superseded_count=superseded,
+            recomputed_count=recomputed,
         )

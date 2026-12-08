@@ -27,13 +27,15 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_rw = sub.add_parser("rewrite", help="执行单条查询改写与高碱阻断核验")
     p_rw.add_argument("--query", required=True, help="施工员检索词")
+    p_rw.add_argument("--query-id", default=None, help="查询稳定标识，用于确定性灰度分桶")
     p_rw.add_argument("--soil", default="neutral_clay", help="路基土层类型")
     p_rw.add_argument("--ph", type=float, default=7.0, help="土层 pH 值")
-    p_rw.add_argument("--gray-bucket", type=int, default=0, help="灰度分桶值 0-99")
+    p_rw.add_argument("--gray-bucket", type=int, default=None, help="灰度分桶值 0-99；缺省按查询标识哈希派生")
 
     p_dict = sub.add_parser("dict", help="耐碱词典灰度发布与回切控制")
     dict_sub = p_dict.add_subparsers(dest="dict_action", required=True)
     dict_sub.add_parser("status", help="查看当前词典版本与配置指纹")
+    dict_sub.add_parser("manual-bans", help="列出仍生效的人工禁令")
     p_canary = dict_sub.add_parser("canary", help="灰度发布")
     p_canary.add_argument("--tag", required=True)
     p_canary.add_argument("--expected-version", type=int, required=True)
@@ -42,6 +44,9 @@ def build_parser() -> argparse.ArgumentParser:
     p_prom.add_argument("--expected-version", type=int, required=True)
     p_rb = dict_sub.add_parser("rollback", help="回切基线")
     p_rb.add_argument("--expected-version", type=int, required=True)
+
+    p_recon = sub.add_parser("reconcile", help="按当前生效规则重算失效旧凭证的排序与拦截")
+    p_recon.add_argument("--dry-run", action="store_true", help="只预览重算对比，不写台账")
 
     p_eval = sub.add_parser("eval", help="运行离线 Recall@k / MRR 核验")
     p_eval.add_argument("--sample", default="eval_benchmark.json", help="sample_data 下评测文件")
@@ -77,11 +82,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         if args.command == "rewrite":
             out = orch.rewrite_and_verify(
                 raw_query=args.query,
+                query_id=args.query_id,
                 soil_env=args.soil,
                 soil_ph=args.ph,
                 gray_bucket=args.gray_bucket,
             )
             _print_json(out)
+            return 0
+
+        if args.command == "reconcile":
+            report = orch.reconcile_stale_vouchers(dry_run=args.dry_run, reason="cli_reconcile")
+            _print_json(report)
             return 0
 
         if args.command == "dict":
@@ -93,19 +104,29 @@ def main(argv: Optional[List[str]] = None) -> int:
                     "mode": st.mode.value,
                     "gray_pct": st.gray_pct,
                     "config_hash": st.config_hash,
+                    "manual_ban_count": len(orch.list_manual_bans(active_only=True)),
                 })
+                return 0
+            if args.dict_action == "manual-bans":
+                _print_json({"manual_bans": orch.list_manual_bans(active_only=False)})
                 return 0
             if args.dict_action == "canary":
                 st = orch.publish_canary(args.tag, args.expected_version, args.gray_pct)
                 _print_json({"active_version_seq": st.active_version_seq, "config_hash": st.config_hash})
                 return 0
             if args.dict_action == "promote":
-                st = orch.dict_hub.promote_to_baseline(args.expected_version)
+                st = orch.promote_to_baseline(args.expected_version)
                 _print_json({"active_version_seq": st.active_version_seq, "config_hash": st.config_hash})
                 return 0
             if args.dict_action == "rollback":
-                st = orch.dict_hub.rollback_to_baseline(args.expected_version)
-                _print_json({"active_version_seq": st.active_version_seq, "config_hash": st.config_hash})
+                st = orch.rollback_to_baseline(args.expected_version)
+                _print_json({
+                    "active_version_seq": st.active_version_seq,
+                    "config_hash": st.config_hash,
+                    "mode": st.mode.value,
+                    "gray_pct": st.gray_pct,
+                    "reconciliation": getattr(st, "reconciliation", None),
+                })
                 return 0
 
         if args.command == "eval":
