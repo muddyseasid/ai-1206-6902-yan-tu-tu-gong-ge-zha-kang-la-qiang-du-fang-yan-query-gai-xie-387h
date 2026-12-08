@@ -1,0 +1,18 @@
+services:
+  geotextile-spec-query:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    ports:
+      - "${GEOGRID_PORT:-19402}:8000"
+    environment:
+      PYTHONPATH: /app/src
+      GEOGRID_DB_PATH: /app/var/geogrid_hub.sqlite3
+      GEOGRID_LEDGER_PATH: /app/var/rewrite_ledger.json
+      GEOGRID_CONFIG_PATH: /app/configs/geogrid_rules.json
+      GEOGRID_SOIL_CATALOG_PATH: /app/configs/soil_alkali_catalog.json
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 3

@@ -1,0 +1,138 @@
+{
+  "catalog_version": "alkali-baseline-v1",
+  "soil_profiles": {
+    "lime_subgrade": {
+      "label": "石灰改良土路基",
+      "typical_ph_range": [9.5, 12.2],
+      "alkali_risk": "HIGH",
+      "collapsible_risk": "LOW"
+    },
+    "cement_stabilized": {
+      "label": "水泥稳定碎石基层",
+      "typical_ph_range": [10.0, 12.6],
+      "alkali_risk": "HIGH",
+      "collapsible_risk": "LOW"
+    },
+    "saline_alkali": {
+      "label": "滨海/内陆盐渍碱土",
+      "typical_ph_range": [8.8, 10.8],
+      "alkali_risk": "HIGH",
+      "collapsible_risk": "MEDIUM"
+    },
+    "collapsible_loess": {
+      "label": "湿陷性黄土路基",
+      "typical_ph_range": [7.8, 8.9],
+      "alkali_risk": "MEDIUM",
+      "collapsible_risk": "HIGH"
+    },
+    "neutral_clay": {
+      "label": "中性黏性土路基",
+      "typical_ph_range": [6.4, 7.8],
+      "alkali_risk": "LOW",
+      "collapsible_risk": "LOW"
+    }
+  },
+  "baseline_rules": [
+    {
+      "rule_id": "BASE-EGA-HIGH-ALKALI",
+      "tier": "BASELINE",
+      "polymer": "EGA",
+      "soil_env": "lime_subgrade",
+      "min_ph": 9.0,
+      "max_ph": 14.0,
+      "action": "BLOCK",
+      "reason_code": "HIGH_ALKALI_GLASS_BLOCKED",
+      "detail": "无碱耐腐涂层不足的普通玻纤格栅在高碱石灰土层存在硅氧键溶蚀风险"
+    },
+    {
+      "rule_id": "BASE-EGA-CEMENT",
+      "tier": "BASELINE",
+      "polymer": "EGA",
+      "soil_env": "cement_stabilized",
+      "min_ph": 9.5,
+      "max_ph": 14.0,
+      "action": "BLOCK",
+      "reason_code": "CEMENT_ALKALI_GLASS_BLOCKED",
+      "detail": "水泥稳定层强碱环境阻断常规玻纤格栅直接代用"
+    },
+    {
+      "rule_id": "BASE-EGA-SALINE",
+      "tier": "BASELINE",
+      "polymer": "EGA",
+      "soil_env": "saline_alkali",
+      "min_ph": 8.8,
+      "max_ph": 14.0,
+      "action": "BLOCK",
+      "reason_code": "SALINE_ALKALI_GLASS_BLOCKED",
+      "detail": "盐渍碱土层禁止未覆膜玻纤格栅"
+    },
+    {
+      "rule_id": "BASE-PET-STRONG-ALKALI",
+      "tier": "BASELINE",
+      "polymer": "PET",
+      "soil_env": "cement_stabilized",
+      "min_ph": 10.5,
+      "max_ph": 14.0,
+      "action": "BLOCK",
+      "reason_code": "PET_HYDROLYSIS_RISK",
+      "detail": "强碱水泥土层(pH>=10.5)下聚酯涤纶存在酯键水解风险"
+    },
+    {
+      "rule_id": "BASE-EGA-LOESS",
+      "tier": "BASELINE",
+      "polymer": "EGA",
+      "soil_env": "collapsible_loess",
+      "min_ph": 7.5,
+      "max_ph": 10.0,
+      "action": "DOWNGRADE",
+      "reason_code": "COLLAPSIBLE_LOESS_MODULUS_GUARD",
+      "detail": "湿陷性黄土沉降变形较大，低延伸率玻纤易脆断，优先改写至经编PET或钢塑GSB"
+    },
+    {
+      "rule_id": "BASE-PP-ALKALI-ALLOW",
+      "tier": "BASELINE",
+      "polymer": "PP",
+      "soil_env": "lime_subgrade",
+      "min_ph": 6.0,
+      "max_ph": 12.8,
+      "action": "ALLOW",
+      "reason_code": "PP_ALKALI_COMPATIBLE",
+      "detail": "聚丙烯单双向格栅具备耐碱稳定性"
+    },
+    {
+      "rule_id": "BASE-GSB-ALKALI-ALLOW",
+      "tier": "BASELINE",
+      "polymer": "GSB",
+      "soil_env": "lime_subgrade",
+      "min_ph": 6.0,
+      "max_ph": 12.5,
+      "action": "ALLOW",
+      "reason_code": "GSB_ALKALI_COMPATIBLE",
+      "detail": "聚乙烯包覆钢塑复合格栅耐受常规石灰改良土碱度"
+    }
+  ],
+  "gray_canary_rules": [
+    {
+      "rule_id": "GRAY-PET-LIME-GUARD",
+      "tier": "GRAY_CANARY",
+      "polymer": "PET",
+      "soil_env": "lime_subgrade",
+      "min_ph": 9.8,
+      "max_ph": 14.0,
+      "action": "BLOCK",
+      "reason_code": "GRAY_PET_LIME_HYDROLYSIS_BLOCKED",
+      "detail": "灰度耐碱策略收紧石灰土层(pH>=9.8)涤纶格栅准入阈值"
+    },
+    {
+      "rule_id": "GRAY-BGA-SALINE-ALLOW",
+      "tier": "GRAY_CANARY",
+      "polymer": "BGA",
+      "soil_env": "saline_alkali",
+      "min_ph": 7.0,
+      "max_ph": 11.5,
+      "action": "ALLOW",
+      "reason_code": "GRAY_BASALT_ALKALI_APPROVED",
+      "detail": "灰度词典放行玄武岩纤维耐碱型格栅用于中等盐渍土"
+    }
+  ]
+}

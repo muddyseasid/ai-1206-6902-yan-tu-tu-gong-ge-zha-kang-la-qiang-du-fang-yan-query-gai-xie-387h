@@ -1,0 +1,34 @@
+{
+  "benchmark_name": "geogrid_rewrite_offline_probe_v1",
+  "k": 3,
+  "cases": [
+    {
+      "query_id": "EVAL-01",
+      "predicted_specs": ["PET80-80", "TGSG80-80", "GSB80-80"],
+      "relevant_specs": ["PET80-80", "经编聚酯80-80"],
+      "blocked_specs": [],
+      "forbidden_specs": []
+    },
+    {
+      "query_id": "EVAL-02",
+      "predicted_specs": ["PP50-50", "GSB50-50", "PET50-50"],
+      "relevant_specs": ["PP50-50", "GSB50-50"],
+      "blocked_specs": ["EGA50-50"],
+      "forbidden_specs": ["EGA50-50"]
+    },
+    {
+      "query_id": "EVAL-03-EMPTY-REL",
+      "predicted_specs": ["PP40-40"],
+      "relevant_specs": [],
+      "blocked_specs": ["EGA40-40"],
+      "forbidden_specs": ["EGA40-40"]
+    },
+    {
+      "query_id": "EVAL-04-MISS",
+      "predicted_specs": ["GSB100-100", "PP100-100"],
+      "relevant_specs": ["TGDG100"],
+      "blocked_specs": [],
+      "forbidden_specs": ["EGA100-100"]
+    }
+  ]
+}

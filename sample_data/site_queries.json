@@ -1,0 +1,57 @@
+{
+  "dataset_name": "roadbed_site_queries_normal",
+  "records": [
+    {
+      "query_id": "Q-101",
+      "raw_query": "双向经编涤纶格栅 80×80 kN/m 延伸率<=10%",
+      "soil_env": "neutral_clay",
+      "soil_ph": 7.2,
+      "gray_bucket": 12,
+      "candidate_logits": {
+        "PET80-80": 3.4,
+        "TGSG80-80": 1.6,
+        "GSB80-80": 1.2,
+        "PP80-80": 0.9
+      }
+    },
+    {
+      "query_id": "Q-102",
+      "raw_query": "双项玻纤土工格栅 50×50 kN/m 石灰土路基",
+      "soil_env": "lime_subgrade",
+      "soil_ph": 10.6,
+      "gray_bucket": 18,
+      "candidate_logits": {
+        "EGA50-50": 3.2,
+        "PP50-50": 2.1,
+        "GSB50-50": 1.9,
+        "PET50-50": 1.4
+      }
+    },
+    {
+      "query_id": "Q-103",
+      "raw_query": "钢塑复合格栅 纵向120横向120千牛每米 湿陷性黄土",
+      "soil_env": "collapsible_loess",
+      "soil_ph": 8.3,
+      "gray_bucket": 8,
+      "candidate_logits": {
+        "GSB120-120": 3.7,
+        "PET120-120": 2.2,
+        "EGA120-120": 0.4,
+        "PP120-120": 1.1
+      }
+    },
+    {
+      "query_id": "Q-104",
+      "raw_query": "单向聚丙烯土工格栅 100 N/mm 水泥稳定层",
+      "soil_env": "cement_stabilized",
+      "soil_ph": 11.4,
+      "gray_bucket": 25,
+      "candidate_logits": {
+        "TGDG100": 3.5,
+        "PP100": 2.7,
+        "GSB100": 1.5,
+        "PET100": -0.6
+      }
+    }
+  ]
+}

@@ -1,0 +1,57 @@
+{
+  "dataset_name": "roadbed_degraded_dirty_cases",
+  "cases": [
+    {
+      "case_id": "DIRTY-OFFSET-01",
+      "description": "全角数字、零宽字符、组合变音符与施工方言混排偏移校验",
+      "raw_query": "🧱\u200b双项\u200c波纤格栅 ５０×５０ KN/米 café\u0301路基 延伸率<=３%",
+      "soil_env": "lime_subgrade",
+      "soil_ph": 10.2,
+      "gray_bucket": 5,
+      "candidate_logits": {
+        "EGA50-50": 2.9,
+        "PP50-50": 1.8,
+        "GSB50-50": 1.5
+      }
+    },
+    {
+      "case_id": "DIRTY-EXTREME-LOGITS-02",
+      "description": "极端数值 Logits (±500) 校验数值稳定性",
+      "raw_query": "双向PP格栅 80×80 kN/m",
+      "soil_env": "neutral_clay",
+      "soil_ph": 7.1,
+      "gray_bucket": 10,
+      "candidate_logits": {
+        "PP80-80": 500.0,
+        "TGSG80-80": 498.5,
+        "EGA80-80": -500.0
+      }
+    },
+    {
+      "case_id": "DIRTY-OOD-NOISE-03",
+      "description": "分布外无意义检索词低能量噪声拒识",
+      "raw_query": "办公打印机硒鼓A4纸箱 300克",
+      "soil_env": "neutral_clay",
+      "soil_ph": 7.0,
+      "gray_bucket": 10,
+      "candidate_logits": {
+        "PP30-30": -2.4,
+        "EGA30-30": -2.8,
+        "GSB30-30": -3.1
+      }
+    },
+    {
+      "case_id": "DIRTY-MPA-UNIT-04",
+      "description": "MPa 与 tf/m 混合单位换算为 kN/m 及灰黄土层阻断",
+      "raw_query": "经编聚酯 45 兆帕 厚度 2.0mm 湿陷性黄土",
+      "soil_env": "collapsible_loess",
+      "soil_ph": 8.4,
+      "gray_bucket": 10,
+      "candidate_logits": {
+        "PET50-50": 3.1,
+        "GSB50-50": 2.3,
+        "EGA50-50": 1.2
+      }
+    }
+  ]
+}
